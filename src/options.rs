@@ -24,6 +24,9 @@ pub(crate) const DEFAULT_PARSE_ERROR_LIMIT: usize = 0;
 
 pub(crate) const DEFAULT_TAB_WIDTH: usize = 4;
 
+/// Binary name. `option_env!` because `CARGO_BIN_NAME` is only set when
+/// cargo is building the `difft` binary target — when this module is
+/// compiled as part of the library, the var is absent and we fall back.
 pub(crate) const BIN_NAME: &str = match option_env!("CARGO_BIN_NAME") {
 	Some(s) => s,
 	None => "difft",

@@ -7,13 +7,13 @@ use crate::parse::guess_language::{self, language_name};
 use crate::parse::syntax::MatchedPos;
 
 #[derive(Debug, PartialEq, Eq)]
-pub(crate) enum FileContent {
+pub enum FileContent {
     Text(String),
     Binary,
 }
 
 #[derive(Debug, Clone)]
-pub(crate) enum FileFormat {
+pub enum FileFormat {
     SupportedLanguage(guess_language::Language),
     PlainText,
     TextFallback { reason: String },
@@ -32,7 +32,7 @@ impl Display for FileFormat {
 }
 
 #[derive(Debug)]
-pub(crate) struct DiffResult {
+pub struct DiffResult {
     pub(crate) display_path: String,
     /// Additional information to display about this file, such as
     /// "Renamed from x.js to y.js".

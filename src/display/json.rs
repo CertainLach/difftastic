@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::cmp::Ordering;
 
 use line_numbers::LineNumber;
 use serde::ser::SerializeStruct;
@@ -6,10 +6,77 @@ use serde::{Serialize, Serializer};
 
 use crate::display::context::{all_matched_lines_filled, opposite_positions};
 use crate::display::hunks::{matched_lines_indexes_for_hunk, matched_pos_to_hunks, merge_adjacent};
-use crate::display::side_by_side::lines_with_novel;
 use crate::lines::MaxLine;
 use crate::parse::syntax::{self, MatchedPos, StringKind};
 use crate::summary::{DiffResult, FileContent, FileFormat};
+
+/// Unchanged lines shown around each hunk in the serialized output.
+/// Matches git's default; trades JSON payload size for context.
+const JSON_CONTEXT_LINES: usize = 3;
+
+/// Reorder a hunk's aligned rows into natural source-position order.
+///
+/// `all_matched_lines_filled` can emit additions *before* the
+/// surrounding unchanged context (a side-effect of how the syntax-tree
+/// alignment merges back into line space) — that makes the rendered
+/// hunk look like it jumps around in line numbers. Rerank each row by
+/// an "lhs-equivalent" position:
+///   * paired and deletion rows: use lhs directly.
+///   * addition rows (no lhs): interpolate from the bracketing paired
+///     anchors so they fall between the matching lhs lines.
+/// Ties go to deletions before additions, so a `-old` line always
+/// shows above a `+new` line that sits at the same lhs slot.
+fn reorder_aligned_lines(
+    aligned: &[(Option<LineNumber>, Option<LineNumber>)],
+) -> Vec<(Option<LineNumber>, Option<LineNumber>)> {
+    let anchors: Vec<(u32, u32)> = aligned
+        .iter()
+        .filter_map(|row| match row {
+            (Some(l), Some(r)) => Some((l.0, r.0)),
+            _ => None,
+        })
+        .collect();
+
+    let key_for = |row: &(Option<LineNumber>, Option<LineNumber>)| -> (f64, u8, u32) {
+        match row {
+            (Some(l), Some(_)) => (l.0 as f64, 1, 0),
+            (Some(l), None) => (l.0 as f64, 1, 0),
+            (None, Some(r)) => {
+                let r_f = r.0 as f64;
+                let prev = anchors.iter().rev().find(|(_, ar)| (*ar as f64) <= r_f);
+                let next = anchors.iter().find(|(_, ar)| (*ar as f64) > r_f);
+                let pos = match (prev, next) {
+                    (Some(&(pl, pr)), Some(&(nl, nr))) if nr > pr => {
+                        pl as f64
+                            + (r_f - pr as f64) * (nl as f64 - pl as f64)
+                                / (nr as f64 - pr as f64)
+                    }
+                    (Some(&(pl, pr)), _) => pl as f64 + (r_f - pr as f64),
+                    (None, Some(&(nl, nr))) => nl as f64 - (nr as f64 - r_f),
+                    (None, None) => r_f,
+                };
+                (pos, 2, r.0)
+            }
+            (None, None) => (f64::MAX, 9, 0),
+        }
+    };
+
+    let mut indexed: Vec<(usize, (f64, u8, u32))> = aligned
+        .iter()
+        .enumerate()
+        .map(|(i, row)| (i, key_for(row)))
+        .collect();
+    indexed.sort_by(|a, b| {
+        a.1
+             .0
+            .partial_cmp(&b.1.0)
+            .unwrap_or(Ordering::Equal)
+            .then(a.1.1.cmp(&b.1.1))
+            .then(a.1.2.cmp(&b.1.2))
+    });
+
+    indexed.into_iter().map(|(i, _)| aligned[i]).collect()
+}
 
 #[derive(Debug, Serialize, PartialEq)]
 #[serde(rename_all = "lowercase")]
@@ -71,7 +138,7 @@ impl<'f> From<&'f DiffResult> for File<'f> {
                     &opposite_to_rhs,
                     lhs_src.max_line(),
                     rhs_src.max_line(),
-                    0,
+                    JSON_CONTEXT_LINES,
                 );
 
                 if hunks.is_empty() {
@@ -100,9 +167,6 @@ impl<'f> From<&'f DiffResult> for File<'f> {
                 let lhs_lines = lhs_src.split('\n').collect::<Vec<&str>>();
                 let rhs_lines = rhs_src.split('\n').collect::<Vec<&str>>();
 
-                let (lhs_lines_with_novel, rhs_lines_with_novel) =
-                    lines_with_novel(&summary.lhs_positions, &summary.rhs_positions);
-
                 let matched_lines = all_matched_lines_filled(
                     &summary.lhs_positions,
                     &summary.rhs_positions,
@@ -120,25 +184,42 @@ impl<'f> From<&'f DiffResult> for File<'f> {
 
                 let mut chunks = Vec::with_capacity(hunks.len());
                 for hunk in &hunks {
-                    let mut lines = BTreeMap::new();
+                    // Vec-backed map: preserves the source-position order we
+                    // hand it (which a BTreeMap would re-sort by key, flipping
+                    // additions ahead of context because `None < Some(_)`).
+                    let mut lines: Vec<((Option<u32>, Option<u32>), Line)> =
+                        Vec::new();
 
-                    let (start_i, end_i) = matched_lines_indexes_for_hunk(matched_lines, hunk, 0);
-                    let aligned_lines = &matched_lines[start_i..end_i];
+                    let (start_i, end_i) = matched_lines_indexes_for_hunk(
+                        matched_lines,
+                        hunk,
+                        JSON_CONTEXT_LINES,
+                    );
+                    let aligned_lines = reorder_aligned_lines(
+                        &matched_lines[start_i..end_i],
+                    );
                     matched_lines = &matched_lines[start_i..];
 
-                    for (lhs_line_num, rhs_line_num) in aligned_lines {
-                        if !lhs_lines_with_novel.contains(&lhs_line_num.unwrap_or(LineNumber(0)))
-                            && !rhs_lines_with_novel
-                                .contains(&rhs_line_num.unwrap_or(LineNumber(0)))
-                        {
-                            continue;
-                        }
-
-                        let line = lines
-                            .entry((lhs_line_num.map(|l| l.0), rhs_line_num.map(|l| l.0)))
-                            .or_insert_with(|| {
-                                Line::new(lhs_line_num.map(|l| l.0), rhs_line_num.map(|l| l.0))
-                            });
+                    for (lhs_line_num, rhs_line_num) in aligned_lines.iter() {
+                        // No `continue` for unchanged lines: we want
+                        // surrounding context emitted too. Their tokens
+                        // carry `novel: false` and render plain with the
+                        // syntax-highlight classes only.
+                        let key = (
+                            lhs_line_num.map(|l| l.0),
+                            rhs_line_num.map(|l| l.0),
+                        );
+                        let idx = match lines.iter().position(|(k, _)| *k == key) {
+                            Some(i) => i,
+                            None => {
+                                lines.push((
+                                    key,
+                                    Line::new(key.0, key.1, &lhs_lines, &rhs_lines),
+                                ));
+                                lines.len() - 1
+                            }
+                        };
+                        let line = &mut lines[idx].1;
 
                         if let Some(line_num) = lhs_line_num {
                             add_changes_to_side(
@@ -158,7 +239,7 @@ impl<'f> From<&'f DiffResult> for File<'f> {
                         }
                     }
 
-                    chunks.push(lines.into_values().collect());
+                    chunks.push(lines.into_iter().map(|(_, l)| l).collect());
                 }
 
                 File::with_sections(
@@ -220,10 +301,15 @@ struct Line<'l> {
 }
 
 impl<'l> Line<'l> {
-    fn new(lhs_number: Option<u32>, rhs_number: Option<u32>) -> Self {
+    fn new(
+        lhs_number: Option<u32>,
+        rhs_number: Option<u32>,
+        lhs_lines: &[&'l str],
+        rhs_lines: &[&'l str],
+    ) -> Self {
         Line {
-            lhs: lhs_number.map(Side::new),
-            rhs: rhs_number.map(Side::new),
+            lhs: lhs_number.map(|n| Side::new(n, lhs_lines.get(n as usize).copied().unwrap_or(""))),
+            rhs: rhs_number.map(|n| Side::new(n, rhs_lines.get(n as usize).copied().unwrap_or(""))),
         }
     }
 }
@@ -231,13 +317,18 @@ impl<'l> Line<'l> {
 #[derive(Debug, Serialize)]
 struct Side<'s> {
     line_number: u32,
+    /// Full source text of this line. Lets an embedding renderer splice
+    /// the change ranges back into surrounding context without round-
+    /// tripping to fetch the blob.
+    content: &'s str,
     changes: Vec<Change<'s>>,
 }
 
 impl<'s> Side<'s> {
-    fn new(line_number: u32) -> Self {
+    fn new(line_number: u32, content: &'s str) -> Self {
         Side {
             line_number,
+            content,
             changes: Vec::new(),
         }
     }
@@ -249,6 +340,10 @@ struct Change<'c> {
     end: u32,
     content: &'c str,
     highlight: Highlight,
+    /// Whether this token differs between sides. Embedding renderers use
+    /// this to mark novelty while still applying syntax-highlight colours
+    /// to the surrounding unchanged tokens.
+    novel: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -313,6 +408,18 @@ pub(crate) fn print(diff: &DiffResult) {
     )
 }
 
+/// Same JSON shape as `--display=json` would print, but delivered through
+/// serde so an embedding caller can serialize it directly into their own
+/// output stream without an intermediate `serde_json::Value`.
+impl Serialize for DiffResult {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        File::from(self).serialize(serializer)
+    }
+}
+
 fn add_changes_to_side<'s>(
     side: &mut Side<'s>,
     line_num: LineNumber,
@@ -321,13 +428,16 @@ fn add_changes_to_side<'s>(
 ) {
     let src_line = src_lines[line_num.0 as usize];
 
-    let matches = matches_for_line(all_matches, line_num);
-    for m in matches {
+    // Emit every token on the line — novel or not — so the consumer can
+    // render syntax-highlighted code with novelty markers overlaid. The
+    // novel flag preserves the original "what actually changed" signal.
+    for m in matches_for_line(all_matches, line_num) {
         side.changes.push(Change {
             start: m.pos.start_col,
             end: m.pos.end_col,
             content: &src_line[(m.pos.start_col as usize)..(m.pos.end_col as usize)],
             highlight: Highlight::from_match(&m.kind),
+            novel: m.kind.is_novel(),
         })
     }
 }
@@ -336,6 +446,5 @@ fn matches_for_line(matches: &[MatchedPos], line_num: LineNumber) -> Vec<&Matche
     matches
         .iter()
         .filter(|m| m.pos.line == line_num)
-        .filter(|m| m.kind.is_novel())
         .collect()
 }
