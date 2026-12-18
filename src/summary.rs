@@ -15,6 +15,7 @@ pub enum FileContent {
 #[derive(Debug, Clone)]
 pub enum FileFormat {
     SupportedLanguage(guess_language::Language),
+    External(String),
     PlainText,
     TextFallback { reason: String },
     Binary,
@@ -24,6 +25,7 @@ impl Display for FileFormat {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::SupportedLanguage(language) => write!(f, "{}", language_name(*language)),
+            Self::External(name) => write!(f, "{}", name),
             Self::PlainText => write!(f, "Text"),
             Self::TextFallback { reason } => write!(f, "Text ({})", reason),
             Self::Binary => write!(f, "Binary"),

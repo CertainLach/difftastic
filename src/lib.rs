@@ -23,6 +23,7 @@ pub mod constants;
 pub mod diff;
 pub mod display;
 pub mod exit_codes;
+pub mod external;
 pub mod files;
 pub mod gitattributes;
 pub mod hash;
@@ -34,6 +35,9 @@ pub mod summary;
 pub mod version;
 pub mod words;
 
+#[cfg(any(target_arch = "wasm32", test))]
+mod wasm;
+
 #[macro_use]
 extern crate log;
 
@@ -43,27 +47,20 @@ use std::path::Path;
 #[cfg(feature = "full")]
 use typed_arena::Arena;
 
-#[cfg(feature = "full")]
 use crate::diff::changes::ChangeMap;
+use crate::diff::shortest_path::{mark_syntax, ExceededGraphLimit};
+use crate::diff::sliders::fix_all_sliders_with;
 #[cfg(feature = "full")]
-use crate::diff::sliders::fix_all_sliders;
-#[cfg(feature = "full")]
+use crate::diff::sliders::prefer_outer_delimiter;
 use crate::diff::unchanged;
-#[cfg(feature = "full")]
 use crate::options::DiffOptions;
 #[cfg(feature = "full")]
 use crate::parse::guess_language::{guess, LanguageOverride};
-#[cfg(any(test, feature = "full"))]
-use crate::parse::syntax;
-#[cfg(feature = "full")]
-use crate::parse::syntax::init_next_prev;
+use crate::parse::syntax::{self, init_next_prev, Syntax};
 #[cfg(feature = "full")]
 use crate::parse::tree_sitter_parser as tsp;
 
 pub use crate::summary::{DiffResult, FileContent, FileFormat};
-
-#[cfg(feature = "full")]
-use self::diff::shortest_path::{mark_syntax, ExceededGraphLimit};
 
 /// Errors that prevent diffing from producing a structural result.
 #[derive(Debug)]
@@ -125,112 +122,140 @@ pub fn diff_str(display_path: &str, lhs_src: &str, rhs_src: &str) -> DiffResult 
 
     let guess_src = if rhs_src.is_empty() { lhs_src } else { rhs_src };
     let language = guess(Path::new(display_path), guess_src, &overrides);
-    let lang_config = language.map(|lang| (lang, tsp::from_language(lang)));
 
+    let Some(language) = language else {
+        if lhs_src == rhs_src {
+            return unchanged_result(display_path, FileFormat::PlainText);
+        }
+        return text_result(display_path, FileFormat::PlainText, lhs_src, rhs_src);
+    };
     if lhs_src == rhs_src {
-        let file_format = match language {
-            Some(language) => FileFormat::SupportedLanguage(language),
-            None => FileFormat::PlainText,
-        };
-        return DiffResult {
-            extra_info: None,
-            display_path: display_path.to_owned(),
-            file_format,
-            lhs_src: FileContent::Text(String::new()),
-            rhs_src: FileContent::Text(String::new()),
-            lhs_positions: vec![],
-            rhs_positions: vec![],
-            hunks: vec![],
-            has_byte_changes: None,
-            has_syntactic_changes: false,
-        };
+        return unchanged_result(display_path, FileFormat::SupportedLanguage(language));
     }
 
-    let (file_format, lhs_positions, rhs_positions) = match lang_config {
-        None => {
-            let lhs_positions = line_parser::change_positions(lhs_src, rhs_src);
-            let rhs_positions = line_parser::change_positions(rhs_src, lhs_src);
-            (FileFormat::PlainText, lhs_positions, rhs_positions)
-        }
-        Some((language, lang_config)) => {
-            let arena = Arena::new();
-            match tsp::to_tree_with_limit(&diff_options, &lang_config, lhs_src, rhs_src) {
-                Ok((lhs_tree, rhs_tree)) => match tsp::to_syntax_with_limit(
-                    lhs_src,
-                    rhs_src,
-                    &lhs_tree,
-                    &rhs_tree,
-                    &arena,
-                    &lang_config,
-                    &diff_options,
-                ) {
-                    Ok((lhs, rhs)) => {
-                        let mut change_map = ChangeMap::default();
-                        let possibly_changed = unchanged::mark_unchanged(&lhs, &rhs, &mut change_map);
-
-                        let mut exceeded_graph_limit = false;
-                        for (lhs_section_nodes, rhs_section_nodes) in possibly_changed {
-                            init_next_prev(&lhs_section_nodes);
-                            init_next_prev(&rhs_section_nodes);
-                            match mark_syntax(
-                                lhs_section_nodes.first().copied(),
-                                rhs_section_nodes.first().copied(),
-                                &mut change_map,
-                                diff_options.graph_limit,
-                            ) {
-                                Ok(()) => {}
-                                Err(ExceededGraphLimit {}) => {
-                                    exceeded_graph_limit = true;
-                                    break;
-                                }
-                            }
-                        }
-
-                        if exceeded_graph_limit {
-                            let lhs_positions = line_parser::change_positions(lhs_src, rhs_src);
-                            let rhs_positions = line_parser::change_positions(rhs_src, lhs_src);
-                            (
-                                FileFormat::TextFallback {
-                                    reason: "exceeded graph limit".into(),
-                                },
-                                lhs_positions,
-                                rhs_positions,
-                            )
-                        } else {
-                            fix_all_sliders(language, &lhs, &mut change_map);
-                            fix_all_sliders(language, &rhs, &mut change_map);
-                            let lhs_positions = syntax::change_positions(&lhs, &change_map);
-                            let rhs_positions = syntax::change_positions(&rhs, &change_map);
-                            (FileFormat::SupportedLanguage(language), lhs_positions, rhs_positions)
-                        }
-                    }
-                    Err(tsp::ExceededParseErrorLimit(n)) => {
-                        let lhs_positions = line_parser::change_positions(lhs_src, rhs_src);
-                        let rhs_positions = line_parser::change_positions(rhs_src, lhs_src);
-                        (
-                            FileFormat::TextFallback {
-                                reason: format!("{n} parse error(s), exceeded limit"),
-                            },
-                            lhs_positions,
-                            rhs_positions,
-                        )
-                    }
+    let lang_config = tsp::from_language(language);
+    let arena = Arena::new();
+    match tsp::to_tree_with_limit(&diff_options, lang_config, lhs_src, rhs_src) {
+        Ok((lhs_tree, rhs_tree)) => match tsp::to_syntax_with_limit(
+            lhs_src,
+            rhs_src,
+            &lhs_tree,
+            &rhs_tree,
+            &arena,
+            lang_config,
+            &diff_options,
+        ) {
+            Ok((lhs, rhs)) => syntax_result(
+                display_path,
+                FileFormat::SupportedLanguage(language),
+                prefer_outer_delimiter(language),
+                lhs_src,
+                rhs_src,
+                &lhs,
+                &rhs,
+            ),
+            Err(tsp::ExceededParseErrorLimit(n)) => text_result(
+                display_path,
+                FileFormat::TextFallback {
+                    reason: format!("{n} parse error(s), exceeded limit"),
                 },
-                Err(tsp::ExceededByteLimit(n)) => {
-                    let lhs_positions = line_parser::change_positions(lhs_src, rhs_src);
-                    let rhs_positions = line_parser::change_positions(rhs_src, lhs_src);
-                    (
-                        FileFormat::TextFallback {
-                            reason: format!("{n} bytes exceeded limit"),
-                        },
-                        lhs_positions,
-                        rhs_positions,
-                    )
-                }
-            }
-        }
-    };
+                lhs_src,
+                rhs_src,
+            ),
+        },
+        Err(tsp::ExceededByteLimit(n)) => text_result(
+            display_path,
+            FileFormat::TextFallback {
+                reason: format!("{n} bytes exceeded limit"),
+            },
+            lhs_src,
+            rhs_src,
+        ),
+    }
+}
 
+pub(crate) fn unchanged_result(display_path: &str, file_format: FileFormat) -> DiffResult {
+    DiffResult {
+        extra_info: None,
+        display_path: display_path.to_owned(),
+        file_format,
+        lhs_src: FileContent::Text(String::new()),
+        rhs_src: FileContent::Text(String::new()),
+        lhs_positions: vec![],
+        rhs_positions: vec![],
+        hunks: vec![],
+        has_byte_changes: None,
+        has_syntactic_changes: false,
+    }
+}
+
+pub(crate) fn text_result(
+    display_path: &str,
+    file_format: FileFormat,
+    lhs_src: &str,
+    rhs_src: &str,
+) -> DiffResult {
+    changed_result(
+        display_path,
+        file_format,
+        lhs_src,
+        rhs_src,
+        line_parser::change_positions(lhs_src, rhs_src),
+        line_parser::change_positions(rhs_src, lhs_src),
+    )
+}
+
+pub(crate) fn syntax_result<'a>(
+    display_path: &str,
+    file_format: FileFormat,
+    prefer_outer_delimiter: bool,
+    lhs_src: &str,
+    rhs_src: &str,
+    lhs: &[&'a Syntax<'a>],
+    rhs: &[&'a Syntax<'a>],
+) -> DiffResult {
+    let diff_options = DiffOptions::default();
+    let mut change_map = ChangeMap::default();
+    for (lhs_section_nodes, rhs_section_nodes) in unchanged::mark_unchanged(lhs, rhs, &mut change_map) {
+        init_next_prev(&lhs_section_nodes);
+        init_next_prev(&rhs_section_nodes);
+        if let Err(ExceededGraphLimit {}) = mark_syntax(
+            lhs_section_nodes.first().copied(),
+            rhs_section_nodes.first().copied(),
+            &mut change_map,
+            diff_options.graph_limit,
+        ) {
+            return text_result(
+                display_path,
+                FileFormat::TextFallback {
+                    reason: "exceeded graph limit".into(),
+                },
+                lhs_src,
+                rhs_src,
+            );
+        }
+    }
+
+    fix_all_sliders_with(prefer_outer_delimiter, lhs, &mut change_map);
+    fix_all_sliders_with(prefer_outer_delimiter, rhs, &mut change_map);
+    changed_result(
+        display_path,
+        file_format,
+        lhs_src,
+        rhs_src,
+        syntax::change_positions(lhs, &change_map),
+        syntax::change_positions(rhs, &change_map),
+    )
+}
+
+fn changed_result(
+    display_path: &str,
+    file_format: FileFormat,
+    lhs_src: &str,
+    rhs_src: &str,
+    lhs_positions: Vec<syntax::MatchedPos>,
+    rhs_positions: Vec<syntax::MatchedPos>,
+) -> DiffResult {
     DiffResult {
         extra_info: None,
         display_path: display_path.to_owned(),

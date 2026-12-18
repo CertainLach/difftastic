@@ -45,16 +45,24 @@ pub(crate) fn fix_all_sliders<'a>(
     nodes: &[&'a Syntax<'a>],
     change_map: &mut ChangeMap<'a>,
 ) {
+    fix_all_sliders_with(prefer_outer_delimiter(language), nodes, change_map);
+}
+
+pub(crate) fn fix_all_sliders_with<'a>(
+    prefer_outer: bool,
+    nodes: &[&'a Syntax<'a>],
+    change_map: &mut ChangeMap<'a>,
+) {
     // TODO: fix sliders that require more than two steps.
     fix_all_sliders_one_step(nodes, change_map);
     fix_all_sliders_one_step(nodes, change_map);
 
-    fix_all_nested_sliders(language, nodes, change_map);
+    fix_all_nested_sliders(prefer_outer, nodes, change_map);
 }
 
 /// Should nested slider correction prefer the inner or outer
 /// delimiter?
-fn prefer_outer_delimiter(language: guess_language::Language) -> bool {
+pub(crate) fn prefer_outer_delimiter(language: guess_language::Language) -> bool {
     use crate::parse::guess_language::Language::*;
     match language {
         // For Lisp family languages, we get the best result with the
@@ -101,11 +109,10 @@ fn fix_all_sliders_one_step<'a>(nodes: &[&'a Syntax<'a>], change_map: &mut Chang
 /// For C-like languages, the first case matches human intuition much
 /// better. Fix the slider to make the inner delimiter novel.
 fn fix_all_nested_sliders<'a>(
-    language: guess_language::Language,
+    prefer_outer: bool,
     nodes: &[&'a Syntax<'a>],
     change_map: &mut ChangeMap<'a>,
 ) {
-    let prefer_outer = prefer_outer_delimiter(language);
     for node in nodes {
         if prefer_outer {
             fix_nested_slider_prefer_outer(node, change_map);

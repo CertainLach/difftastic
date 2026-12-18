@@ -422,7 +422,7 @@ pub(crate) fn color_positions(
 
                 // Underline novel words inside comments in code, but
                 // don't apply it to every single line in plaintext.
-                if matches!(file_format, FileFormat::SupportedLanguage(_)) {
+                if matches!(file_format, FileFormat::SupportedLanguage(_) | FileFormat::External(_)) {
                     style = style.underline();
                 }
 
