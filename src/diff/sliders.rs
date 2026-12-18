@@ -676,7 +676,7 @@ impl Syntax<'_> {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "full"))]
 mod tests {
     use pretty_assertions::assert_eq;
     use typed_arena::Arena;

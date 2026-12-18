@@ -79,7 +79,9 @@ fn main() {
         println!("cargo:rerun-if-changed={}", parser.src_dir);
     }
 
-    parsers.par_iter().for_each(|p| p.build());
+    if std::env::var_os("CARGO_FEATURE_FULL").is_some() {
+        parsers.par_iter().for_each(|p| p.build());
+    }
     commit_info();
 
     if let Some((version, _, _)) = rustc::triple() {

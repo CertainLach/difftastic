@@ -475,7 +475,7 @@ fn shrink_unchanged_at_ends<'a>(
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "full"))]
 mod tests {
     use typed_arena::Arena;
 

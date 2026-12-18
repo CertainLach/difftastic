@@ -37,20 +37,32 @@ pub mod words;
 #[macro_use]
 extern crate log;
 
+#[cfg(feature = "full")]
 use std::path::Path;
 
+#[cfg(feature = "full")]
 use typed_arena::Arena;
 
+#[cfg(feature = "full")]
 use crate::diff::changes::ChangeMap;
+#[cfg(feature = "full")]
 use crate::diff::sliders::fix_all_sliders;
+#[cfg(feature = "full")]
 use crate::diff::unchanged;
+#[cfg(feature = "full")]
 use crate::options::DiffOptions;
+#[cfg(feature = "full")]
 use crate::parse::guess_language::{guess, LanguageOverride};
-use crate::parse::syntax::{self, init_next_prev};
+#[cfg(any(test, feature = "full"))]
+use crate::parse::syntax;
+#[cfg(feature = "full")]
+use crate::parse::syntax::init_next_prev;
+#[cfg(feature = "full")]
 use crate::parse::tree_sitter_parser as tsp;
 
 pub use crate::summary::{DiffResult, FileContent, FileFormat};
 
+#[cfg(feature = "full")]
 use self::diff::shortest_path::{mark_syntax, ExceededGraphLimit};
 
 /// Errors that prevent diffing from producing a structural result.
@@ -90,6 +102,7 @@ impl std::error::Error for DiffError {}
 ///
 /// Returns [`DiffError::NotUtf8`] if either side fails UTF-8 validation —
 /// callers should fall back to a binary diff path in that case.
+#[cfg(feature = "full")]
 pub fn diff(display_path: &str, lhs_bytes: &[u8], rhs_bytes: &[u8]) -> Result<DiffResult, DiffError> {
     let lhs_src = std::str::from_utf8(lhs_bytes).map_err(|e| DiffError::NotUtf8 {
         side: Side::Lhs,
@@ -105,6 +118,7 @@ pub fn diff(display_path: &str, lhs_bytes: &[u8], rhs_bytes: &[u8]) -> Result<Di
 
 /// Same as [`diff`] but takes pre-validated `&str` sides — useful when the
 /// caller already has text on hand and wants to skip the UTF-8 check.
+#[cfg(feature = "full")]
 pub fn diff_str(display_path: &str, lhs_src: &str, rhs_src: &str) -> DiffResult {
     let overrides: Vec<(LanguageOverride, Vec<glob::Pattern>)> = Vec::new();
     let diff_options = DiffOptions::default();
