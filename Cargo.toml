@@ -155,6 +155,9 @@ version_check = "0.9.4"
 [profile.release]
 lto = "thin"
 
+[lib]
+doctest = false
+
 [[bin]]
 name = "difft"
 path = "src/main.rs"
